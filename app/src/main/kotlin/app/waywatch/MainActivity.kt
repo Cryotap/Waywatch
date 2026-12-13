@@ -171,8 +171,7 @@ class MainActivity : Activity() {
 
         val history = store.json("chat")
         if (history.length() == 0) {
-            bubble(messages, "Hi, I watch your roads. Try \"from NE1 7RU to Hexham\" or \"watch Gateshead\"." +
-                if (store.apiKey.isEmpty()) " First, add your free TomTom key in Settings (☰)." else "", false)
+            bubble(messages, "Hi, I watch your buses. Send me their numbers, like \"12, 39 and X84\", or \"watch Scotswood Road\".", false)
         }
         for (i in 0 until history.length()) {
             val m = history.getJSONObject(i)
@@ -182,7 +181,7 @@ class MainActivity : Activity() {
         val row = LinearLayout(this)
         row.gravity = Gravity.CENTER_VERTICAL
         row.setPadding(dp(12), dp(4), dp(12), dp(8))
-        val box = field("Journey, place or question", draft)
+        val box = field("Bus numbers, street or question", draft)
         box.imeOptions = EditorInfo.IME_ACTION_SEND
         val send = button("Send")
         val submit = {
@@ -236,17 +235,14 @@ class MainActivity : Activity() {
     private fun ask(message: String) {
         worker.execute {
             try {
-                val pending = store.json("pending")
-                val out = Core.run("chat", "${pending.optString(0)}\t${pending.optString(1)}\t$message")
-                    .split('\t', limit = 6)
-                val (action, a, b) = out
-                store.putJson("pending", org.json.JSONArray().put(out[3]).put(out[4]))
+                val (action, arg, company, answer) = Core.run("chat", message).split('\t', limit = 4)
                 when (action) {
-                    "route", "area" -> add(action, a, b)
+                    "bus" -> add("bus", arg.split(','), company)
+                    "words" -> add("words", listOf(arg), company)
                     "list" -> reply(listText())
-                    "remove" -> reply(remove(a))
+                    "remove" -> reply(remove(arg))
                     "check" -> reply(Checker.check(applicationContext))
-                    else -> reply(out[5])
+                    else -> reply(answer)
                 }
             } catch (e: Exception) {
                 reply(e.message ?: "Something went wrong. Try again.")
@@ -254,25 +250,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun add(kind: String, a: String, b: String) {
-        if (store.apiKey.isEmpty()) {
-            reply("I need your free TomTom key first. Open ☰ > Settings, paste it in, then send that again.")
-            return
+    private fun add(kind: String, values: List<String>, company: String) {
+        synchronized(Store.LOCK) {
+            val list = store.watches().toMutableList()
+            var id = System.currentTimeMillis()
+            for (v in values) {
+                if (list.none { it.kind == kind && it.value.equals(v, true) && it.company == company }) {
+                    list.add(Watch(id++, kind, v, company, true))
+                }
+            }
+            store.save(list)
         }
-        val net = Net(store.apiKey)
-        val start = net.find(a)
-        val watch = if (kind == "route") {
-            val end = net.find(b)
-            Watch(System.currentTimeMillis(), kind, "${start.name} → ${end.name}", net.route(start, end), 0, true)
-        } else {
-            Watch(System.currentTimeMillis(), kind, start.name, "${start.lat},${start.lon}", b.toInt().coerceIn(1609, 24 * 1609), true)
-        }
-        synchronized(Store.LOCK) { store.save(store.watches() + watch) }
         CheckJob.schedule(applicationContext)
-        val miles = if (kind == "area") " (${Math.round(watch.radius / 1609.0)} miles around)" else ""
-        val every = Checker.minutes(store)
-        reply("Added: ${watch.title}$miles. I'll check every $every minutes. Wrong place? Say \"remove " +
-            "${store.watches().size}\" and try a postcode.")
+        reply("Watching: ${values.joinToString()}. I'll check every ${store.interval} minutes.")
         reply(Checker.check(applicationContext))
     }
 
@@ -303,7 +293,7 @@ class MainActivity : Activity() {
             store.save(store.watches().filter { it.id != w.id })
             val current = store.json("current")
             for (i in current.length() - 1 downTo 0) {
-                if (current.getJSONObject(i).getString("k").startsWith("${w.id}:")) current.remove(i)
+                if (current.getJSONObject(i).getString("k").startsWith("${w.id}|")) current.remove(i)
             }
             store.putJson("current", current)
         }
@@ -314,12 +304,11 @@ class MainActivity : Activity() {
 
     private fun savedPage(): View = scrolling { page ->
         val list = store.watches()
-        if (list.isEmpty()) page.addView(text("Nothing saved yet. Add a journey or place on Home.", 16f, MUTED))
+        if (list.isEmpty()) page.addView(text("Nothing saved yet. Add your buses on Home.", 16f, MUTED))
         list.forEach { w ->
             val card = card()
             card.addView(text(w.title, 17f, TEXT))
-            card.addView(text(if (w.kind == "route") "Journey" else "Area, ${Math.round(w.radius / 1609.0)} miles",
-                14f, MUTED))
+            card.addView(text(if (w.kind == "bus") "Bus number" else "Street or place", 14f, MUTED))
             @Suppress("UseSwitchCompatOrMaterialCode")
             val on = Switch(this)
             on.text = "Alerts"
@@ -353,22 +342,14 @@ class MainActivity : Activity() {
     private fun edit(w: Watch) {
         val form = column()
         form.setPadding(dp(20), dp(8), dp(20), 0)
-        val name = field("Name", w.title)
-        form.addView(name)
-        val miles = field("Radius in miles", Math.round(w.radius / 1609.0).toString())
-        miles.inputType = InputType.TYPE_CLASS_NUMBER
-        name.setTextColor(Color.BLACK)
-        miles.setTextColor(Color.BLACK)
-        if (w.kind == "area") form.addView(miles)
+        val value = field(if (w.kind == "bus") "Bus number" else "Street or place", w.value)
+        value.setTextColor(Color.BLACK)
+        form.addView(value)
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert)
             .setTitle("Edit")
             .setView(form)
             .setPositiveButton("Save") { _, _ ->
-                val title = name.text.toString().trim().ifEmpty { w.title }
-                val radius = if (w.kind == "area") {
-                    ((miles.text.toString().toIntOrNull() ?: 5).coerceIn(1, 24)) * 1609
-                } else 0
-                change(w.copy(title = title, radius = radius))
+                change(w.copy(value = value.text.toString().trim().ifEmpty { w.value }))
                 show("saved")
             }
             .setNegativeButton("Cancel", null)
@@ -393,7 +374,7 @@ class MainActivity : Activity() {
         }
         page.addView(now)
         page.addView(text(store.status, 14f, MUTED))
-        page.addView(text("${store.used(Checker.today())} of 75 free checks used today", 14f, MUTED))
+        page.addView(text(store.health, 14f, MUTED))
 
         fun section(title: String, name: String, empty: String) {
             val h = text(title, 18f, ACCENT)
@@ -405,23 +386,23 @@ class MainActivity : Activity() {
             for (i in 0 until items.length()) {
                 val o = items.getJSONObject(i)
                 val card = card()
-                card.addView(text(o.getString("title"), 17f, if (o.getBoolean("blocked")) ALERT else TEXT))
+                card.addView(text(o.getString("title"), 17f, ALERT))
                 card.addView(text(o.getString("body"), 15f, TEXT))
                 card.addView(text("${o.getString("watch")}\n${time.format(Date(o.getLong("at")))}", 13f, MUTED))
                 page.addView(card, spaced())
             }
         }
-        section("Right now", "current", "No problems known.")
+        section("Posted now", "current", "No notices for your buses or streets.")
         section("Alert history", "log", "No alerts yet.")
     }
 
     // ---- settings ----
 
     private fun settingsPage(): View = scrolling { page ->
-        page.addView(text("TomTom API key (free, from developer.tomtom.com)", 14f, MUTED))
-        val key = field("Paste key", store.apiKey)
-        key.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-        page.addView(key)
+        page.addView(text("More updates pages (optional, one https address per line)", 14f, MUTED))
+        val extra = field("https://...", store.extra)
+        extra.setSingleLine(false)
+        page.addView(extra)
         fun number(label: String, value: Int): EditText {
             page.addView(text(label, 14f, MUTED))
             val f = field(label, value.toString())
@@ -434,7 +415,7 @@ class MainActivity : Activity() {
         val to = number("Stop checking at (hour, 0-23)", store.toHour)
         val save = button("Save")
         save.setOnClickListener {
-            store.apiKey = key.text.toString()
+            store.extra = extra.text.toString()
             store.interval = (every.text.toString().toIntOrNull() ?: 30).coerceIn(15, 720)
             store.fromHour = (from.text.toString().toIntOrNull() ?: 6).coerceIn(0, 23)
             store.toHour = (to.text.toString().toIntOrNull() ?: 20).coerceIn(0, 23)

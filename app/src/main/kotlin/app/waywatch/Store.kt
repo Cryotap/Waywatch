@@ -4,15 +4,17 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A saved journey or area. `geometry` is the route line, or the area centre. */
+/** A bus number ("bus") or a street or place name ("words"). `company` is "*" for any. */
 data class Watch(
     val id: Long,
     val kind: String,
-    val title: String,
-    val geometry: String,
-    val radius: Int,
+    val value: String,
+    val company: String,
     val enabled: Boolean,
-)
+) {
+    val title: String
+        get() = (if (kind == "bus") "Bus $value" else value) + (if (company == "*") "" else " ($company)")
+}
 
 class Store(context: Context) {
     companion object {
@@ -20,11 +22,17 @@ class Store(context: Context) {
         val LOCK = Any()
     }
 
-    private val p = context.getSharedPreferences("waywatch", Context.MODE_PRIVATE)
+    private val p = context.getSharedPreferences("waywatch2", Context.MODE_PRIVATE)
 
-    var apiKey: String
-        get() = p.getString("key", "") ?: ""
-        set(v) { p.edit().putString("key", v.trim()).apply() }
+    /** Extra updates pages, one address per line. */
+    var extra: String
+        get() = p.getString("extra", "") ?: ""
+        set(v) { p.edit().putString("extra", v.trim()).apply() }
+
+    fun sources(): List<Source> = Net.defaults + extra.lines().map { it.trim() }
+        .filter { it.startsWith("https://") }
+        .map { Source(it.removePrefix("https://").removePrefix("www.").substringBefore('/'), it) }
+
     var interval: Int
         get() = p.getInt("interval", 30)
         set(v) { p.edit().putInt("interval", v).apply() }
@@ -34,6 +42,9 @@ class Store(context: Context) {
     var toHour: Int
         get() = p.getInt("toHour", 20)
         set(v) { p.edit().putInt("toHour", v).apply() }
+    var health: String
+        get() = p.getString("health", "") ?: ""
+        set(v) { p.edit().putString("health", v).apply() }
     var status: String
         get() = p.getString("status", "Not checked yet") ?: ""
         set(v) { p.edit().putString("status", v).apply() }
@@ -42,30 +53,20 @@ class Store(context: Context) {
         val a = JSONArray(p.getString("watches", "[]"))
         return (0 until a.length()).map {
             val o = a.getJSONObject(it)
-            Watch(o.getLong("id"), o.getString("kind"), o.getString("title"),
-                o.getString("geometry"), o.getInt("radius"), o.getBoolean("enabled"))
+            Watch(o.getLong("id"), o.getString("kind"), o.getString("value"),
+                o.getString("company"), o.getBoolean("enabled"))
         }
     }
 
     fun save(list: List<Watch>) {
         val a = JSONArray()
         list.forEach {
-            a.put(JSONObject().put("id", it.id).put("kind", it.kind).put("title", it.title)
-                .put("geometry", it.geometry).put("radius", it.radius).put("enabled", it.enabled))
+            a.put(JSONObject().put("id", it.id).put("kind", it.kind).put("value", it.value)
+                .put("company", it.company).put("enabled", it.enabled))
         }
         p.edit().putString("watches", a.toString()).apply()
     }
 
     fun json(name: String): JSONArray = JSONArray(p.getString(name, "[]"))
     fun putJson(name: String, a: JSONArray) { p.edit().putString(name, a.toString()).apply() }
-
-    /** Counts incident requests per day so the free tier is never exceeded. */
-    fun takeRequest(day: String, cap: Int): Boolean {
-        val used = if (p.getString("day", "") == day) p.getInt("used", 0) else 0
-        if (used >= cap) return false
-        p.edit().putString("day", day).putInt("used", used + 1).apply()
-        return true
-    }
-
-    fun used(day: String): Int = if (p.getString("day", "") == day) p.getInt("used", 0) else 0
 }

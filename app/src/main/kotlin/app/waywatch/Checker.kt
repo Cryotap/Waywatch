@@ -15,21 +15,6 @@ import java.util.Locale
 
 object Checker {
     private const val CHANNEL = "traffic"
-    private const val DAILY_CAP = 75
-
-    fun today(): String = SimpleDateFormat("yyyy-MM-dd", Locale.UK).format(Date())
-
-    private fun tiles(w: Watch): List<String> =
-        Core.run("tiles", if (w.kind == "route") "route\n${w.geometry}" else "area\n${w.geometry}\t${w.radius}")
-            .lines().filter { it.isNotEmpty() }
-
-    /** Minutes between background checks, stretched if the list is large. */
-    fun minutes(store: Store): Int {
-        val count = store.watches().filter { it.enabled }.flatMap { tiles(it) }.distinct().size
-        val window = Math.floorMod(store.toHour - store.fromHour, 24).let { if (it == 0) 24 else it } * 60
-        return Core.run("interval", "${store.interval}\t$window\t${maxOf(count, 1)}").toIntOrNull() ?: 30
-    }
-
     fun inWindow(store: Store): Boolean {
         val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         val a = store.fromHour
@@ -44,68 +29,48 @@ object Checker {
     @Synchronized
     fun check(context: Context): String {
         val store = Store(context)
-        if (store.apiKey.isEmpty()) return finish(store, "Add your TomTom key in Settings first.")
         val watches = store.watches().filter { it.enabled }
-        if (watches.isEmpty()) return finish(store, "Nothing to check yet. Tell me a journey or a place.")
-        val net = Net(store.apiKey)
-        val cache = HashMap<String, List<String>>()
+        val rules = watches.joinToString("\n") { "${it.id}\t${it.kind}\t${it.value}\t${it.company}" }
+        val byId = watches.associateBy { it.id.toString() }
         val old = store.json("seen")
-        val seen = HashMap<String, Int>()
-        for (i in 0 until old.length()) {
-            val o = old.getJSONObject(i)
-            seen[o.getString("k")] = o.getInt("m")
-        }
+        val seen = (0 until old.length()).map { old.getString(it) }.toCollection(LinkedHashSet())
+        val previous = store.json("current")
         val current = JSONArray()
-        val nowSeen = JSONArray()
-        val log = store.json("log")
         val fresh = ArrayList<JSONObject>()
-        var problem = ""
-        for (w in watches) {
+        val health = StringBuilder()
+        var unread = 0
+        for (source in store.sources()) {
             try {
-                val rows = ArrayList<String>()
-                for (box in tiles(w)) {
-                    rows += cache[box] ?: run {
-                        if (!store.takeRequest(today(), DAILY_CAP)) {
-                            throw IllegalStateException("Today's free checks are used up.")
-                        }
-                        net.incidents(box).also { cache[box] = it }
-                    }
-                }
-                val head = if (w.kind == "route") "route\t${w.geometry}" else "area\t${w.geometry}\t${w.radius}"
-                val out = Core.run("evaluate", (listOf(head) + rows).joinToString("\n"))
-                for (line in out.lines().filter { it.isNotEmpty() }) {
-                    val f = line.split('\t', limit = 5)
-                    val mins = f[1].toInt()
-                    val k = "${w.id}:${f[0]}"
-                    val item = JSONObject().put("watch", w.title).put("title", f[3]).put("body", f[4])
-                        .put("blocked", f[2] == "2").put("at", System.currentTimeMillis()).put("k", k)
+                val out = Core.run("evaluate", "${source.name}\n$rules\n=HTML=\n${Net.page(source.url)}").lines()
+                val count = out.first().removePrefix("#").toInt()
+                health.append("${source.name}: ")
+                    .append(if (count > 0) "read $count bus notices" else "no notices could be read")
+                    .append('\n')
+                for (line in out.drop(1)) {
+                    val f = line.split('\t', limit = 3)
+                    val w = byId[f[0]] ?: continue
+                    val k = "${w.id}|${source.name}|${f[1]}"
+                    val item = JSONObject().put("watch", "${w.title} \u00b7 ${source.name}").put("title", f[1])
+                        .put("body", f[2]).put("at", System.currentTimeMillis()).put("k", k)
+                        .put("source", source.name)
                     current.put(item)
-                    // Notify once, and again only if the delay grows by 10 minutes.
-                    val before = seen[k]
-                    if (before == null || mins >= before + 10) {
-                        fresh.add(item)
-                        nowSeen.put(JSONObject().put("k", k).put("m", mins))
-                    } else {
-                        nowSeen.put(JSONObject().put("k", k).put("m", before))
-                    }
+                    // Notify once per notice.
+                    if (seen.add(k)) fresh.add(item)
                 }
             } catch (e: Exception) {
-                problem = e.message ?: "Couldn't reach the traffic service."
-                // Keep what we knew, so a failed check doesn't re-notify or blank the screen.
-                val prefix = "${w.id}:"
-                seen.filterKeys { it.startsWith(prefix) }.forEach { (k, m) ->
-                    nowSeen.put(JSONObject().put("k", k).put("m", m))
-                }
-                val previous = store.json("current")
+                unread++
+                health.append("${source.name}: couldn't open the page (${e.message})\n")
+                // Keep what we knew from this company.
                 for (i in 0 until previous.length()) {
                     val o = previous.getJSONObject(i)
-                    if (o.getString("k").startsWith(prefix)) current.put(o)
+                    if (o.getString("source") == source.name) current.put(o)
                 }
             }
         }
-        // A place may have been deleted or paused while we were fetching.
+        store.health = health.toString().trim()
+        // Something may have been deleted or paused while we were fetching.
         synchronized(Store.LOCK) {
-            val live = store.watches().filter { it.enabled }.map { "${it.id}:" }
+            val live = store.watches().filter { it.enabled }.map { "${it.id}|" }
             fun alive(k: String) = live.any { k.startsWith(it) }
             for (i in current.length() - 1 downTo 0) {
                 if (!alive(current.getJSONObject(i).getString("k"))) current.remove(i)
@@ -113,19 +78,23 @@ object Checker {
             fresh.retainAll { alive(it.getString("k")) }
             store.putJson("current", current)
         }
+        val keep = JSONArray()
+        seen.toList().takeLast(1000).forEach { keep.put(it) }
+        store.putJson("seen", keep)
+        val log = store.json("log")
         val history = JSONArray()
         fresh.forEach { history.put(it) }
         for (i in 0 until log.length()) if (history.length() < 100) history.put(log.get(i))
-        store.putJson("seen", nowSeen)
         store.putJson("log", history)
         fresh.forEach { notify(context, it) }
 
         val found = current.length()
         val summary = when {
-            problem.isNotEmpty() -> problem
-            found == 0 -> "All clear on everything you're watching."
-            found == 1 -> "1 problem found. See Updates."
-            else -> "$found problems found. See Updates."
+            watches.isEmpty() -> "Nothing to check yet. Tell me your bus numbers."
+            found == 1 -> "1 notice found. See Updates."
+            found > 1 -> "$found notices found. See Updates."
+            unread > 0 -> "No notices found, but some pages couldn't be opened. See Updates."
+            else -> "No notices found for your buses or streets."
         }
         return finish(store, summary)
     }

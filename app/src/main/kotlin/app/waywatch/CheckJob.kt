@@ -34,7 +34,7 @@ class CheckJob : JobService() {
                 jobs.cancel(ID)
                 return
             }
-            val period = Checker.minutes(store) * 60_000L
+            val period = store.interval * 60_000L
             if (jobs.getPendingJob(ID)?.intervalMillis == period) return
             jobs.schedule(JobInfo.Builder(ID, ComponentName(context, CheckJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
